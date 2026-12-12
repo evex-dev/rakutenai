@@ -282,6 +282,8 @@ export type SendMessageChunk =
   | { type: 'annotation'; data: Record<string, unknown> }
   /** contentType: 'FOLLOWUP_FILTERS' (#21) */
   | { type: 'followup-filters'; filters: string[] }
+  /** contentType: 'NEXT_SUGGESTION' (ライブテスト 2026-12-12 で実測) */
+  | { type: 'next-suggestion'; followups: string[] }
   /** contentType: 'AGENT_STEP' (#24/#25) */
   | { type: 'agent-step'; data: AgentStepData }
   /** 未知のcontentType。console.warnで捨てずにそのまま渡す */
@@ -975,6 +977,16 @@ export class Thread {
                     type: 'followup-filters',
                     filters: Array.isArray(content.followupFiltersData?.filters)
                       ? content.followupFiltersData.filters.filter(
+                          (f: unknown) => typeof f === 'string',
+                        )
+                      : [],
+                  } as const
+                  break
+                case 'NEXT_SUGGESTION':
+                  yield {
+                    type: 'next-suggestion',
+                    followups: Array.isArray(content.nextSuggestionData?.followups)
+                      ? content.nextSuggestionData.followups.filter(
                           (f: unknown) => typeof f === 'string',
                         )
                       : [],
