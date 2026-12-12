@@ -5,7 +5,9 @@
   "scripts": {
     "example": "node --experimental-strip-types example/client.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-timeout=10000 --experimental-strip-types test/chat.test.ts test/audit.test.ts test/audit2.test.ts test/missing-apis.test.ts"
+    "test": "node --test --test-timeout=10000 --experimental-strip-types test/chat.test.ts test/audit.test.ts test/audit2.test.ts test/missing-apis.test.ts",
+    "publish": "pnpm dlx jsr publish",
+    "publish:dry": "pnpm dlx jsr publish --allow-dirty --dry-run"
   },
   "devDependencies": {
     "@ai-sdk/provider": "^4.0.7",
