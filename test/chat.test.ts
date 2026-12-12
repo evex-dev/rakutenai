@@ -265,6 +265,37 @@ test('contentsが無いペイロードでも落ちず、新contentTypeをyield�
   thread.close()
 })
 
+test('NEXT_SUGGESTIONが型付きchunkで流れる (ライブテスト 2026-12-12)', async () => {
+  const { thread } = await makeThread()
+  FakeWebSocket.onSend = (ws) => {
+    ws.emit(ack())
+    ws.emit(
+      append([
+        text('ok'),
+        {
+          contentType: 'NEXT_SUGGESTION',
+          nextSuggestionData: { followups: ['もっと詳しく', '別の角度で'] },
+        },
+        { contentType: 'NEXT_SUGGESTION', nextSuggestionData: {} },
+      ]),
+    )
+    ws.emit(done())
+  }
+  const chunks = await sendText(thread)
+  assert.deepEqual(
+    chunks.map((c) => c.type),
+    ['ack', 'text-delta', 'next-suggestion', 'next-suggestion', 'done'],
+  )
+  const sug = chunks.filter((c) => c.type === 'next-suggestion')
+  assert.deepEqual(sug[0]?.type === 'next-suggestion' ? sug[0].followups : null, [
+    'もっと詳しく',
+    '別の角度で',
+  ])
+  // nextSuggestionData欠落でも落ちず空配列
+  assert.deepEqual(sug[1]?.type === 'next-suggestion' ? sug[1].followups : null, [])
+  thread.close()
+})
+
 test('トークン使用量が累計される (#23)', async () => {
   const { thread } = await makeThread()
   FakeWebSocket.onSend = (ws) => {

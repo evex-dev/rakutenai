@@ -65,6 +65,11 @@ export type ChatResponseStream = {
                       followupFiltersData: { filters: string[] }
                     }
                   | {
+                      // ライブテスト (2026-12-12) で実測: フォローアップ提案
+                      contentType: 'NEXT_SUGGESTION'
+                      nextSuggestionData: { followups: string[] }
+                    }
+                  | {
                       // #24/#25
                       contentType: 'AGENT_STEP'
                       agentStepData: {

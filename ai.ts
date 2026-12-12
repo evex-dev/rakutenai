@@ -417,7 +417,7 @@ export const rakutenAI = (modelId: RakutenAIModelId): LanguageModelV2 => {
                   finish(chunk.chatLimitExceeded ? 'length' : 'stop')
                 }
                 // ack / event / notification / tool-call / image / annotation /
-                // followup-filters / agent-step / unknown はAI SDK層では表面化しない
+                // followup-filters / agent-step / next-suggestion / unknown はAI SDK層では表面化しない
                 // （画像生成結果はURLのみで、file part化には再ダウンロードが要るため）
               }
               // DONEが来ずにストリームが終わってもfinishを保証する
