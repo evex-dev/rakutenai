@@ -177,7 +177,7 @@ function requireRecord(data: unknown, ctx: string): Record<string, unknown> {
   return data
 }
 
-// ---------- エージェント一覧 (M1) ----------
+// ---------- エージェント一覧 ----------
 
 /** シナリオエージェント1件。詳細は一覧レスポンス自体に含まれる。 */
 export interface ScenarioAgent {
