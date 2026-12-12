@@ -9,6 +9,164 @@ interface ApiResponse<T> {
   }
 }
 
+/** REST呼び出しのオプション。 */
+export interface RequestOptions {
+  /** 呼び出し側のキャンセル用シグナル */
+  signal?: AbortSignal
+  /** タイムアウト (ms)。0で無効。default: 30000 (uploadは60000) */
+  timeoutMs?: number
+  /** 差し替え用fetch（プロキシ/テスト用）。default: globalThis.fetch */
+  fetch?: typeof fetch
+}
+
+/** APIエラー。HTTPステータスと業務エラーコードを保持する。 */
+export class RakutenAIError extends Error {
+  readonly code?: string
+  readonly status?: number
+  constructor(
+    message: string,
+    opts?: { code?: string; status?: number; cause?: unknown },
+  ) {
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined)
+    this.name = 'RakutenAIError'
+    this.code = opts?.code
+    this.status = opts?.status
+  }
+}
+
+/** トークン無効系のエラーかどうか (#13/#15)。リフレッシュ+リトライの判定に使う。 */
+export function isTokenInvalidError(err: unknown): boolean {
+  if (err instanceof RakutenAIError) {
+    if (err.status === 401 || err.code === '4010300') return true
+  }
+  const message = err instanceof Error ? err.message : String(err)
+  return /invalid token|token validation failed|unauthorized/i.test(message)
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+const truncate = (s: string, max = 300) =>
+  s.length > max ? `${s.slice(0, max)}…` : s
+
+function abortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason
+  if (reason instanceof Error) return reason
+  const err = new Error('The operation was aborted')
+  err.name = 'AbortError'
+  return err
+}
+
+/**
+ * fetchを実行し、ApiResponse形式を検証してdataを返す。
+ * - 非JSON (HTMLエラーページ等) でもJSON.parse例外を漏らさず RakutenAIError にする
+ * - code は文字列/数値どちらでも受け付け、'0'/0 以外は業務エラー
+ * - dataの形状は validate で検証し、必須フィールド欠落をここで弾く
+ * - タイムアウトと呼び出し側AbortSignalの両方に対応
+ */
+async function apiRequest<T>(
+  url: string,
+  init: RequestInit,
+  opts: RequestOptions | undefined,
+  fallbackMessage: string,
+  validate: (data: unknown) => T,
+): Promise<{ data: T; headers: Headers }> {
+  const fetchFn = opts?.fetch ?? globalThis.fetch
+  const timeoutMs = opts?.timeoutMs ?? 30_000
+  if (opts?.signal?.aborted) throw abortError(opts.signal)
+
+  const controller = new AbortController()
+  let timedOut = false
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+      : null
+  const onAbort = () => controller.abort()
+  opts?.signal?.addEventListener('abort', onAbort, { once: true })
+
+  let response: Response
+  let text: string
+  try {
+    response = await fetchFn(url, { ...init, signal: controller.signal })
+    text = await response.text()
+  } catch (err) {
+    if (timedOut) {
+      throw new RakutenAIError(`Request timed out after ${timeoutMs}ms: ${url}`, {
+        code: 'TIMEOUT',
+        cause: err,
+      })
+    }
+    if (opts?.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw abortError(opts?.signal)
+    }
+    throw new RakutenAIError(
+      `Network error: ${err instanceof Error ? err.message : String(err)}`,
+      { code: 'NETWORK_ERROR', cause: err },
+    )
+  } finally {
+    if (timer) clearTimeout(timer)
+    opts?.signal?.removeEventListener('abort', onAbort)
+  }
+
+  let json: unknown = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    json = null
+  }
+
+  if (!isRecord(json)) {
+    // HTMLエラーページ・空ボディ・壊れたJSON
+    throw new RakutenAIError(
+      response.ok
+        ? `${fallbackMessage}: response is not JSON${text ? `: ${truncate(text)}` : ' (empty body)'}`
+        : `HTTP Error: ${response.status}${text ? `: ${truncate(text)}` : ''}`,
+      { status: response.status, code: 'INVALID_RESPONSE' },
+    )
+  }
+
+  const code = json.code !== undefined ? String(json.code) : undefined
+  const message =
+    typeof json.message === 'string'
+      ? json.message
+      : isRecord(json.error) && typeof json.error.message === 'string'
+        ? json.error.message
+        : ''
+  if (!response.ok || code === undefined || code !== '0') {
+    throw new RakutenAIError(
+      message || (response.ok ? fallbackMessage : `HTTP Error: ${response.status}`),
+      { status: response.status, code },
+    )
+  }
+  if (!('data' in json)) {
+    throw new RakutenAIError(`${fallbackMessage}: response has no data field`, {
+      status: response.status,
+      code: 'INVALID_RESPONSE',
+    })
+  }
+  return { data: validate(json.data), headers: response.headers }
+}
+
+function requireString(data: Record<string, unknown>, field: string, ctx: string): string {
+  const v = data[field]
+  if (typeof v !== 'string' || v === '') {
+    throw new RakutenAIError(`${ctx}: missing or invalid field "${field}"`, {
+      code: 'INVALID_RESPONSE',
+    })
+  }
+  return v
+}
+
+function requireRecord(data: unknown, ctx: string): Record<string, unknown> {
+  if (!isRecord(data)) {
+    throw new RakutenAIError(`${ctx}: data is not an object`, { code: 'INVALID_RESPONSE' })
+  }
+  return data
+}
+
 export interface AuthTokens {
   accessToken: string
   refreshToken: string
@@ -17,8 +175,26 @@ export interface AuthTokens {
   expiresAt: number
 }
 
+function parseAuthTokens(data: unknown, headers: Headers, ctx: string): AuthTokens {
+  const d = requireRecord(data, ctx)
+  const accessToken = requireString(d, 'accessToken', ctx)
+  const refreshToken = requireString(d, 'refreshToken', ctx)
+  // expiresヘッダが壊れている/過去でも NaN を掴まない
+  const expiresStr = headers.get('expires')
+  const parsed = expiresStr ? new Date(expiresStr).getTime() : NaN
+  const expiresAt =
+    Number.isFinite(parsed) && parsed > Date.now() ? parsed : Date.now() + 3600_000
+  return {
+    accessToken,
+    refreshToken,
+    idToken: typeof d.idToken === 'string' ? d.idToken : '',
+    userType: typeof d.userType === 'string' ? d.userType : '',
+    expiresAt,
+  }
+}
+
 // スレッド作成リクエストの型
-interface CreateThreadRequest {
+export interface CreateThreadRequest {
   scenarioAgentId: string // 使用するAIエージェントのID
   title?: string // スレッドのタイトル（任意）
   sourceLanguage?: string // ソース言語 (例: "ja")
@@ -71,9 +247,11 @@ export interface ThreadData {
 }
 
 export const generateDeviceID = () => {
-  const n = Math.random().toString(36).substring(2, 8)
-  const s = `${crypto.randomUUID()}-${n}`
-  return s
+  // Math.randomではなく暗号論的乱数を使う
+  const bytes = new Uint8Array(6)
+  crypto.getRandomValues(bytes)
+  const suffix = Array.from(bytes, (b) => b.toString(36).padStart(2, '0')).join('')
+  return `${crypto.randomUUID()}-${suffix}`
 }
 
 const BASE_URL = 'https://ai.rakuten.co.jp' // Br.apiBasePath
@@ -115,6 +293,18 @@ export async function generateSignature(
     .replace(/=/g, '')
 }
 
+/**
+ * 署名対象のパラメータ文字列。キー順（同キーは値順）でソートして `k=v` を連結する。
+ * 値はデコード済みの生値を使う（Webアプリの実装に合わせる。URLエンコードしない）。
+ * 重複キーも落とさない。
+ */
+function signedParamString(entries: Array<[string, string]>): string {
+  return [...entries]
+    .sort(([ka, va], [kb, vb]) => (ka < kb ? -1 : ka > kb ? 1 : va < vb ? -1 : va > vb ? 1 : 0))
+    .map(([key, value]) => `${key}=${value}`)
+    .join('')
+}
+
 /** 署名用ヘッダーの組み立て (pNe相当) */
 export async function getSignedHeaders(
   method: string,
@@ -123,15 +313,7 @@ export async function getSignedHeaders(
 ) {
   const timestamp = Math.floor(Date.now() / 1000).toString()
   const nonce = generateNonce()
-
-  // パラメータをアルファベット順にソートして連結
-  const sortedParams = Object.keys(params)
-    .sort()
-    .map((key) => `${key}=${params[key]}`)
-    .join('')
-
-  // シグネチャ対象文字列: [METHOD][PATH][PARAMS][TIMESTAMP][NONCE]
-  const rawString = `${method.toUpperCase()}${urlPath}${sortedParams}${timestamp}${nonce}`
+  const rawString = `${method.toUpperCase()}${urlPath}${signedParamString(Object.entries(params))}${timestamp}${nonce}`
   const signature = await generateSignature(rawString, SECRET_KEY)
 
   return {
@@ -141,85 +323,59 @@ export async function getSignedHeaders(
   }
 }
 
+const baseHeaders = (deviceId: string, token?: string) => ({
+  'X-Platform': 'WEB',
+  'X-Country-Code': 'JP',
+  'Device-ID': deviceId,
+  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+})
+
 /** 匿名認証トークンの取得 */
 export async function fetchAnonymousToken(
-  DEVICE_ID: string,
+  deviceId: string,
+  opts?: RequestOptions,
 ): Promise<AuthTokens> {
   const endpoint = '/api/v2/auth/anonymous'
-  const url = `${BASE_URL}${endpoint}`
-
-  // 1. 署名ヘッダーの取得
-  const signedHeaders = await getSignedHeaders('GET', endpoint)
-
-  // 2. fetch の実行
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Platform': 'WEB',
-      'X-Country-Code': 'JP',
-      'Device-ID': DEVICE_ID,
-      ...signedHeaders,
+  const { data, headers } = await apiRequest(
+    `${BASE_URL}${endpoint}`,
+    {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        ...baseHeaders(deviceId),
+        ...(await getSignedHeaders('GET', endpoint)),
+      },
     },
-  })
-
-  if (!response.ok) {
-    throw new Error(`HTTP Error: ${response.status}`)
-  }
-
-  const result = (await response.json()) as ApiResponse<AuthTokens>
-
-  // 3. 業務エラーチェック (on.handle相当)
-  if (result.code !== '0') {
-    throw new Error(result.message || 'Authentication Failed')
-  }
-
-  // レスポンスヘッダから expires を取得
-  const expiresStr = response.headers.get('expires')
-  const expiresAt = expiresStr
-    ? new Date(expiresStr).getTime()
-    : Date.now() + 3600000 // フォールバック: 1時間
-
-  return { ...result.data, expiresAt }
+    opts,
+    'Authentication failed',
+    (d) => d,
+  )
+  return parseAuthTokens(data, headers, 'fetchAnonymousToken')
 }
 
 export async function refreshAuthToken(
   deviceId: string,
   accessToken: string,
   refreshToken: string,
+  opts?: RequestOptions,
 ): Promise<AuthTokens> {
   const endpoint = '/api/v2/auth/refresh'
-  const url = `${BASE_URL}${endpoint}`
-
-  const signedHeaders = await getSignedHeaders('POST', endpoint)
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${accessToken}`,  // ★ 追加
-      'X-Platform': 'WEB',
-      'X-Country-Code': 'JP',
-      'Device-ID': deviceId,
-      ...signedHeaders,
+  const { data, headers } = await apiRequest(
+    `${BASE_URL}${endpoint}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...baseHeaders(deviceId, accessToken),
+        ...(await getSignedHeaders('POST', endpoint)),
+      },
+      body: JSON.stringify({ refreshToken }),
     },
-    body: JSON.stringify({ refreshToken }),
-  })
-
-  if (!response.ok) {
-    throw new Error(`HTTP Error: ${response.status}`)
-  }
-
-  const result = (await response.json()) as ApiResponse<AuthTokens>
-  if (result.code !== '0') {
-    throw new Error(result.message || 'Token refresh failed')
-  }
-
-  const expiresStr = response.headers.get('expires')
-  const expiresAt = expiresStr
-    ? new Date(expiresStr).getTime()
-    : Date.now() + 3600000
-
-  return { ...result.data, expiresAt }
+    opts,
+    'Token refresh failed',
+    (d) => d,
+  )
+  return parseAuthTokens(data, headers, 'refreshAuthToken')
 }
 
 const WS_BASE_URL = 'wss://companion.ai.rakuten.co.jp' // Br.wsBasePath
@@ -233,55 +389,39 @@ export async function getSignedWsUrl(
   const nonce = generateNonce()
   const method = 'GET'
 
-  // 1. ベースとなる URL オブジェクトを作成
   const wsUrl = new URL(`${WS_BASE_URL}${path}`)
-
-  // 2. 認証トークンをパラメータに追加
   wsUrl.searchParams.set('accessToken', accessToken)
   wsUrl.searchParams.set('platform', 'WEB')
 
-  // 3. 署名対象のパラメータを整理 (x- で始まるものを除外してソート)
-  // ここでは既存の searchParams を元に組み立てる
-  const params: Record<string, string> = {}
+  // 署名対象: x- で始まるものを除く全パラメータ（重複キー含む）
+  const entries: Array<[string, string]> = []
   wsUrl.searchParams.forEach((value, key) => {
-    if (!key.toLowerCase().startsWith('x-')) {
-      params[key] = value
-    }
+    if (!key.toLowerCase().startsWith('x-')) entries.push([key, value])
   })
-
-  const sortedParamString = Object.keys(params)
-    .sort()
-    .map((key) => `${key}=${params[key]}`)
-    .join('')
-
-  // 4. 署名対象文字列の組み立て: [METHOD][PATH][PARAMS][TIMESTAMP][NONCE]
-  const rawString = `${method}${wsUrl.pathname}${sortedParamString}${timestamp}${nonce}`
+  const rawString = `${method}${wsUrl.pathname}${signedParamString(entries)}${timestamp}${nonce}`
   const signature = await generateSignature(rawString, SECRET_KEY)
 
-  // 5. 署名用パラメータを URL に追加
   wsUrl.searchParams.set('x-timestamp', timestamp)
   wsUrl.searchParams.set('x-nonce', nonce)
   wsUrl.searchParams.set('x-signature', signature)
 
   return wsUrl.toString()
 }
+
 /**
- * 新しいチャットスレッドを作成する
+ * 新しいチャットスレッドを作成する。
+ * 注意: 非冪等。トークン無効エラーでのリトライは、リクエストが処理前に
+ * 弾かれている前提でのみ安全（withAuthRetry参照）。タイムアウト等の
+ * 結果不明エラーではリトライしないこと。
  */
 export async function createChatThread(
   deviceId: string,
   token: string,
   requestData: CreateThreadRequest,
+  opts?: RequestOptions,
 ): Promise<ThreadData> {
   const endpoint = '/api/v1/thread'
-  const url = `${BASE_URL}${endpoint}`
-  // 2. 署名ヘッダーの生成
-  // POSTリクエストの場合、ボディは署名対象に含めず、
-  // メソッド、パス、(URLクエリ)パラメータ、時間、ノンスで構成されるのが一般的です。
-  const signedHeaders = await getSignedHeaders('POST', endpoint)
-
-  // リクエストボディの組み立て
-  const body: any = {
+  const body: Record<string, unknown> = {
     scenarioAgentId: requestData.scenarioAgentId,
   }
   if (requestData.title) body.title = requestData.title
@@ -289,38 +429,52 @@ export async function createChatThread(
   if (requestData.targetLanguage) body.targetLanguage = requestData.targetLanguage
   if (requestData.shareableLinkId) {
     body.shareableLinkId = requestData.shareableLinkId
-    body.multipleThreadMode = requestData.multipleThreadMode ?? true // デフォルトtrue
-    // 共有からforkする場合はタイトルに "Continue: " プレフィックスを付ける
+    body.multipleThreadMode = requestData.multipleThreadMode ?? true
     if (!body.title) body.title = 'Continue: '
   }
 
-  // 3. fetch の実行
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      'X-Platform': 'WEB',
-      'X-Country-Code': 'JP',
-      'Device-ID': deviceId, // 以前定義した関数
-      ...signedHeaders,
+  const { data } = await apiRequest(
+    `${BASE_URL}${endpoint}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...baseHeaders(deviceId, token),
+        ...(await getSignedHeaders('POST', endpoint)),
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  })
+    opts,
+    'Failed to create thread',
+    (d) => {
+      const rec = requireRecord(d, 'createChatThread')
+      // id / threadId のどちらかは必須。欠けたら後段で undefined を掴む前に落とす
+      const id =
+        typeof rec.id === 'string' && rec.id
+          ? rec.id
+          : typeof rec.threadId === 'string' && rec.threadId
+            ? rec.threadId
+            : null
+      if (!id) {
+        throw new RakutenAIError('createChatThread: missing thread id', {
+          code: 'INVALID_RESPONSE',
+        })
+      }
+      return { ...rec, id, threadId: (rec.threadId as string) ?? id } as unknown as ThreadData
+    },
+  )
+  return data
+}
 
-  if (!response.ok) {
-    const errorText = await response.text()
-    throw new Error(`HTTP Error ${response.status}: ${errorText}`)
-  }
-
-  const result = (await response.json()) as ApiResponse<ThreadData>
-
-  // 4. 業務エラーチェック
-  if (result.code !== '0') {
-    throw new Error(result.message || 'Failed to create thread')
-  }
-
-  return result.data
+export interface UploadFileResponse {
+  originalFilename: string
+  objectKey: string
+  fileId: string
+  openaiFileId: string
+  azureFileId: string
+  bytes: number
+  fileUrl: string
+  id: string
 }
 
 export async function uploadFile(
@@ -330,22 +484,19 @@ export async function uploadFile(
     file: File
     threadId: string
     isImage?: boolean
+    /** 紐付けるエージェントID。default: Rakuten AI本体 */
+    agentId?: string
   },
-) {
+  opts?: RequestOptions,
+): Promise<UploadFileResponse> {
   const endpoint = '/api/v1/files/upload'
-  const url = `${BASE_URL}${endpoint}`
-  // 2. 署名ヘッダーの生成
-  // POSTリクエストの場合、ボディは署名対象に含めず、
-  // メソッド、パス、(URLクエリ)パラメータ、時間、ノンスで構成されるのが一般的です。
-  const signedHeaders = await getSignedHeaders('POST', endpoint)
-
   const formData = new FormData()
   formData.append('file', requestData.file)
   const jsonFile = new File(
     [
       JSON.stringify({
         type: requestData.isImage ? 'VISION_DATA' : 'USER_DATA',
-        agentId: '6812e64f9dfaf301f7000001',
+        agentId: requestData.agentId ?? '6812e64f9dfaf301f7000001',
         threadId: requestData.threadId,
       }),
     ],
@@ -354,41 +505,32 @@ export async function uploadFile(
   )
   formData.append('request', jsonFile)
 
-  // 3. fetch の実行
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'X-Platform': 'WEB',
-      'X-Country-Code': 'JP',
-      'Device-ID': deviceId, // 以前定義した関数
-      ...signedHeaders,
+  const { data } = await apiRequest(
+    `${BASE_URL}${endpoint}`,
+    {
+      method: 'POST',
+      headers: {
+        ...baseHeaders(deviceId, token),
+        ...(await getSignedHeaders('POST', endpoint)),
+      },
+      body: formData,
     },
-    body: formData,
-  })
-
-  if (!response.ok) {
-    const errorText = await response.text()
-    throw new Error(`HTTP Error ${response.status}: ${errorText}`)
-  }
-
-  const result = (await response.json()) as ApiResponse<{
-    originalFilename: string
-    objectKey: string
-    fileId: string
-    openaiFileId: string
-    azureFileId: string
-    bytes: number
-    fileUrl: string
-    id: string
-  }>
-
-  // 4. 業務エラーチェック
-  if (result.code !== '0') {
-    throw new Error(result.message || 'Failed to create thread')
-  }
-
-  return result.data
+    { timeoutMs: 60_000, ...opts },
+    'Failed to upload file',
+    (d) => {
+      const rec = requireRecord(d, 'uploadFile')
+      requireString(rec, 'fileId', 'uploadFile')
+      requireString(rec, 'fileUrl', 'uploadFile')
+      return {
+        ...rec,
+        originalFilename:
+          typeof rec.originalFilename === 'string'
+            ? rec.originalFilename
+            : requestData.file.name,
+      } as unknown as UploadFileResponse
+    },
+  )
+  return data
 }
 
 // 共有関連の型定義
@@ -446,36 +588,34 @@ export async function createShare(
   deviceId: string,
   token: string,
   requestData: CreateShareRequest,
+  opts?: RequestOptions,
 ): Promise<CreateShareResponse> {
+  if (!requestData.messageIds?.length) {
+    throw new RakutenAIError('createShare: messageIds must not be empty', {
+      code: 'INVALID_ARGUMENT',
+    })
+  }
   const endpoint = '/api/v1/share/create'
-  const url = `${BASE_URL}${endpoint}`
-  const signedHeaders = await getSignedHeaders('POST', endpoint)
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      'X-Platform': 'WEB',
-      'X-Country-Code': 'JP',
-      'Device-ID': deviceId,
-      ...signedHeaders,
+  const { data } = await apiRequest(
+    `${BASE_URL}${endpoint}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...baseHeaders(deviceId, token),
+        ...(await getSignedHeaders('POST', endpoint)),
+      },
+      body: JSON.stringify(requestData),
     },
-    body: JSON.stringify(requestData),
-  })
-
-  if (!response.ok) {
-    const errorText = await response.text()
-    throw new Error(`HTTP Error ${response.status}: ${errorText}`)
-  }
-
-  const result = (await response.json()) as ApiResponse<CreateShareResponse>
-
-  if (result.code !== '0') {
-    throw new Error(result.message || 'Failed to create share')
-  }
-
-  return result.data
+    opts,
+    'Failed to create share',
+    (d) => {
+      const rec = requireRecord(d, 'createShare')
+      requireString(rec, 'shareId', 'createShare')
+      return rec as unknown as CreateShareResponse
+    },
+  )
+  return data
 }
 
 /** 共有されたスレッドを取得する */
@@ -483,32 +623,76 @@ export async function getShare(
   deviceId: string,
   token: string,
   shareId: string,
+  opts?: RequestOptions,
 ): Promise<ShareData> {
-  const endpoint = `/api/v1/share/${shareId}`
-  const url = `${BASE_URL}${endpoint}`
-  const signedHeaders = await getSignedHeaders('GET', endpoint)
-
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'X-Platform': 'WEB',
-      'X-Country-Code': 'JP',
-      'Device-ID': deviceId,
-      ...signedHeaders,
+  if (!shareId) {
+    throw new RakutenAIError('getShare: shareId must not be empty', {
+      code: 'INVALID_ARGUMENT',
+    })
+  }
+  // パスに埋め込む値はエンコードし、署名対象もエンコード後のパスに揃える
+  const endpoint = `/api/v1/share/${encodeURIComponent(shareId)}`
+  const { data } = await apiRequest(
+    `${BASE_URL}${endpoint}`,
+    {
+      method: 'GET',
+      headers: {
+        ...baseHeaders(deviceId, token),
+        ...(await getSignedHeaders('GET', endpoint)),
+      },
     },
-  })
+    opts,
+    'Failed to get share',
+    (d) => {
+      const rec = requireRecord(d, 'getShare')
+      requireString(rec, 'scenarioAgentId', 'getShare')
+      if (!Array.isArray(rec.messageList)) {
+        throw new RakutenAIError('getShare: messageList is not an array', {
+          code: 'INVALID_RESPONSE',
+        })
+      }
+      return rec as unknown as ShareData
+    },
+  )
+  return data
+}
 
-  if (!response.ok) {
-    const errorText = await response.text()
-    throw new Error(`HTTP Error ${response.status}: ${errorText}`)
-  }
-
-  const result = (await response.json()) as ApiResponse<ShareData>
-
-  if (result.code !== '0') {
-    throw new Error(result.message || 'Failed to get share')
-  }
-
-  return result.data
+/**
+ * スレッド内のメッセージを削除する (#14)。
+ * Webアプリの実装: DELETE /api/v2/thread/messages
+ * body: { threadId, messageIdList }
+ * 冪等（削除済みを再度消しても結果は同じ）なのでリトライ安全。
+ * 空リストはAPIを呼ばず true を返す。
+ */
+export async function deleteMessages(
+  deviceId: string,
+  token: string,
+  requestData: { threadId: string; messageIdList: string[] },
+  opts?: RequestOptions,
+): Promise<boolean> {
+  if (!requestData.messageIdList?.length) return true
+  const endpoint = '/api/v2/thread/messages'
+  const { data } = await apiRequest(
+    `${BASE_URL}${endpoint}`,
+    {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        ...baseHeaders(deviceId, token),
+        ...(await getSignedHeaders('DELETE', endpoint)),
+      },
+      body: JSON.stringify(requestData),
+    },
+    opts,
+    'Failed to delete messages',
+    (d) => {
+      if (typeof d !== 'boolean') {
+        throw new RakutenAIError('deleteMessages: data is not a boolean', {
+          code: 'INVALID_RESPONSE',
+        })
+      }
+      return d
+    },
+  )
+  return data
 }

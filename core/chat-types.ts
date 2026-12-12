@@ -46,11 +46,51 @@ export type ChatResponseStream = {
                 messageId: string
                 reqMessageId: string
                 language: string
-                contents: (
+                contents?: (
                   | {
                       contentType: 'TEXT' | 'SUMMARY_TEXT'
                       textData: {
                         text: string
+                      }
+                    }
+                  | {
+                      // #1: 形状未確定のため生データを許容する
+                      contentType: 'ANNOTATION'
+                      annotationData?: Record<string, unknown>
+                      [key: string]: unknown
+                    }
+                  | {
+                      // #21
+                      contentType: 'FOLLOWUP_FILTERS'
+                      followupFiltersData: { filters: string[] }
+                    }
+                  | {
+                      // #24/#25
+                      contentType: 'AGENT_STEP'
+                      agentStepData: {
+                        label?: string
+                        stepType?: string
+                        details?: {
+                          reasoning?: string
+                          status?: string
+                          next?: string
+                          [key: string]: unknown
+                        }
+                        source?: string
+                        [key: string]: unknown
+                      }
+                    }
+                  | {
+                      contentType: 'OUTPUT_IMAGE'
+                      outputImageData: {
+                        imageGens: {
+                          thumbnail: string
+                          preview?: string
+                          index: number
+                          total: number
+                          width: number
+                          height: number
+                        }[]
                       }
                     }
                   | {
@@ -71,9 +111,9 @@ export type ChatResponseStream = {
                 trace: {
                   id: string
                 }
-                chatLimitExceeded: false
-                retry: false
-                isStopped: false
+                chatLimitExceeded: boolean
+                retry: boolean
+                isStopped: boolean
                 timestamp: number
               }
             | {
@@ -82,7 +122,7 @@ export type ChatResponseStream = {
                 threadId: string
                 messageId: string
                 reqMessageId: string
-                language: 'ja'
+                language: string
                 contents: {
                   contentType: 'OUTPUT_IMAGE'
                   outputImageData: {
@@ -100,9 +140,9 @@ export type ChatResponseStream = {
                 trace: {
                   id: string
                 }
-                chatLimitExceeded: false
-                retry: false
-                isStopped: false
+                chatLimitExceeded: boolean
+                retry: boolean
+                isStopped: boolean
                 timestamp: number
               }
             | {
@@ -111,7 +151,7 @@ export type ChatResponseStream = {
                 threadId: string
                 messageId: string
                 reqMessageId: string
-                language: 'ja'
+                language: string
                 trace: {
                   id: string
                   url: string
@@ -127,7 +167,7 @@ export type ChatResponseStream = {
                 threadId: string
                 messageId: string
                 reqMessageId: string
-                language: 'ja'
+                language: string
                 trace: { id: string }
                 progressEvent: {
                   name: 'web-search.start' | ({} & string)
@@ -205,7 +245,7 @@ export type ChatRequestMessage = {
         userId: string
         threadId: string
         messageId: string
-        language: 'ja'
+        language: string
         platform: 'WEB'
         timestamp: number
         contents: (
@@ -226,12 +266,12 @@ export type ChatRequestMessage = {
               }
           }
         )[]
-        retry: false
+        retry: boolean
         debug: false
-        timezoneString: 'Asia/Tokyo'
-        countryCode: 'JP'
-        city: 'Nerima'
-        explicitSearch: 'AUTO'
+        timezoneString: string
+        countryCode: string
+        city: string
+        explicitSearch: string
       }
     }
     metadata: {
