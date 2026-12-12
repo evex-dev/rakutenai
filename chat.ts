@@ -13,8 +13,22 @@ import {
   getShare,
   type CreateShareResponse,
   type RequestOptions,
+  listAllAgents,
+  listRakutenAgents,
+  listAgentSections,
+  getScenarioIds,
+  searchAgentsByName,
+  listFavorites,
+  listUserThreads,
+  type AgentPage,
+  type AgentSection,
+  type PageParams,
+  type ScenarioAgent,
+  type ScenarioIds,
   type ThreadData,
 } from './core/types.ts'
+
+export type { AgentPage, AgentSection, PageParams, ScenarioAgent, ScenarioIds }
 import type { ChatRequestMessage, ChatResponseStream } from './core/chat-types.ts'
 
 const DEFAULT_AGENT_ID = '6812e64f9dfaf301f7000001'
@@ -76,7 +90,11 @@ export class User {
   private refreshPromise: Promise<void> | null = null
   #requestDefaults: RequestOptions
 
-  private constructor(deviceId: string, tokens: AuthTokens, opts?: UserOptions) {
+  private constructor(
+    deviceId: string,
+    tokens: AuthTokens,
+    opts?: UserOptions,
+  ) {
     this.deviceId = deviceId
     this.accessToken = tokens.accessToken
     this.refreshToken = tokens.refreshToken
@@ -226,6 +244,77 @@ export class User {
       isImage: Boolean(opts.isImage),
     }
   }
+
+  // ---------- エージェント一覧 ----------
+
+  /** 全シナリオエージェント一覧。匿名でも取得できる。 */
+  async listAgents(
+    params?: PageParams & RequestOptions,
+  ): Promise<AgentPage<ScenarioAgent>> {
+    return this.withAuthRetry((token) =>
+      listAllAgents(this.deviceId, token, params, this.requestOptions(params)),
+    )
+  }
+
+  /** 楽天系シナリオエージェント一覧（Music / Japan Living Assistant / Travel / Ichiba）。 */
+  async listRakutenAgents(
+    params?: PageParams & RequestOptions,
+  ): Promise<AgentPage<ScenarioAgent>> {
+    return this.withAuthRetry((token) =>
+      listRakutenAgents(this.deviceId, token, params, this.requestOptions(params)),
+    )
+  }
+
+  /** セクション別エージェント一覧（All / Rakuten / Learning / Entertainment）。 */
+  async listAgentSections(
+    params?: PageParams & RequestOptions,
+  ): Promise<AgentPage<AgentSection>> {
+    return this.withAuthRetry((token) =>
+      listAgentSections(this.deviceId, token, params, this.requestOptions(params)),
+    )
+  }
+
+  /** 既知のエージェントID一覧（DEFAULT_AGENT_ID 等）。 */
+  async getScenarioIds(opts?: RequestOptions): Promise<ScenarioIds> {
+    return this.withAuthRetry((token) =>
+      getScenarioIds(this.deviceId, token, this.requestOptions(opts)),
+    )
+  }
+
+  /**
+   * 名前でエージェントを検索する。
+   * 注意：ライブ実測では `query=楽天` が totalElements=1 を返しながら content は
+   * 空だった。サーバー側のページング挙動は未解明。
+   */
+  async searchAgents(
+    query: string,
+    params?: PageParams & RequestOptions,
+  ): Promise<AgentPage<ScenarioAgent>> {
+    return this.withAuthRetry((token) =>
+      searchAgentsByName(this.deviceId, token, query, params, this.requestOptions(params)),
+    )
+  }
+
+  /** お気に入りエージェント一覧。匿名は空。 */
+  async listFavorites(
+    params?: PageParams & RequestOptions,
+  ): Promise<AgentPage<ScenarioAgent>> {
+    return this.withAuthRetry((token) =>
+      listFavorites(this.deviceId, token, params, this.requestOptions(params)),
+    )
+  }
+
+  // ---------- スレッド一覧 / 履歴 ----------
+
+  /** サーバーに保存された自分のスレッド一覧。匿名は空。ログイン後に履歴が入る。 */
+  async listThreads(
+    params?: (PageParams & { type?: string }) & RequestOptions,
+  ): Promise<AgentPage<ThreadData>> {
+    return this.withAuthRetry((token) =>
+      listUserThreads(this.deviceId, token, params, this.requestOptions(params)),
+    )
+  }
+
 }
 export interface UploadedFile {
   fileId: string
