@@ -13,6 +13,7 @@ import {
   getShare,
   type CreateShareResponse,
   type RequestOptions,
+  type ThreadData,
 } from './core/types.ts'
 import type { ChatRequestMessage, ChatResponseStream } from './core/chat-types.ts'
 
@@ -48,6 +49,14 @@ export function normalizeError(err: unknown, context = 'WebSocket error'): Rakut
         ? `event type "${anyErr.type}"`
         : String(err)
   return new RakutenAIError(`${context}: ${detail}`, { cause: err })
+}
+
+/**
+ * explicitSearchの正規化。'ON' はサーバーが 4000101 で拒否するため
+ * 'AUTO' に寄せる (ライブ検証 D1/D2a)。JS呼び出し側が文字列で渡した場合も拾う。
+ */
+export function normalizeExplicitSearch(value: string | undefined): string {
+  return value === 'ON' ? 'AUTO' : (value ?? 'AUTO')
 }
 
 export interface UserOptions {
@@ -121,6 +130,8 @@ export class User {
           )
         } catch {
           // refresh token自体が失効している等。匿名セッションとして作り直す。
+          // 注意: このフォールバックは匿名専用の前提。Rakuten IDログインが
+          // 追加されたら、ログイン済みセッションを匿名に格下げしないこと。
           newTokens = await fetchAnonymousToken(this.deviceId, this.#requestDefaults)
         }
         this.accessToken = newTokens.accessToken
@@ -168,16 +179,24 @@ export class User {
         token,
         {
           scenarioAgentId,
-          title: opts?.title ?? '新しいスレッド',
+          title: opts?.title || '新しいスレッド',
           sourceLanguage: opts?.sourceLanguage,
           targetLanguage: opts?.targetLanguage,
         },
         this.requestOptions(opts),
       ),
     )
-    return Thread.connect(thread.id, this, { ...opts, scenarioAgentId })
+    return Thread.connect(thread.id, this, { ...opts, scenarioAgentId, data: thread })
   }
 
+  /**
+   * ファイルをアップロードする。
+   *
+   * 注意: `threadId` を省略すると、どのスレッドにも属さないランダムなUUIDが
+   * threadIdとして使われる (#20)。アップロード自体は成功し、返される
+   * `fileId` は後のメッセージで参照できるが、そのスレッドとの紐付けは
+   * 意味を持たない。スレッドに紐付けたい場合は `Thread.uploadFile()` を使うこと。
+   */
   async uploadFile(
     opts: {
       file: File
@@ -225,6 +244,24 @@ export interface UsageStats {
 }
 
 export type LastUsageStats = { inputTokens: number; outputTokens: number; cachedInputTokens?: number } | null
+
+/**
+ * 検索結果の出典注釈。ライブ実測 (2026-12-12, audit2c D2b: TBS NEWS DIGの3件)。
+ * `startIndex` / `endIndex` は実測では常に -1 で、本文中の出典アンカー位置は
+ * 入っていない。`snippet` は記事一覧ページの抜粋文。
+ */
+export interface AnnotationItem {
+  url: string
+  title: string
+  startIndex: number
+  endIndex: number
+  type: string
+  snippet?: string
+  iconUrl?: string
+  defaultIconUrl?: string
+  domainName?: string
+  [key: string]: unknown
+}
 
 export interface AgentStepData {
   label?: string
@@ -278,8 +315,8 @@ export type SendMessageChunk =
     }
   | { type: 'image-thumbnail'; url: string; index?: number; total?: number }
   | { type: 'image'; url: string; index?: number; total?: number }
-  /** contentType: 'ANNOTATION' (#1)。形状が未確定のため生データをそのまま渡す */
-  | { type: 'annotation'; data: Record<string, unknown> }
+  /** contentType: 'ANNOTATION'。ライブ実測の形状で型付き (audit2c D2b) */
+  | { type: 'annotation'; annotations: AnnotationItem[] }
   /** contentType: 'FOLLOWUP_FILTERS' (#21) */
   | { type: 'followup-filters'; filters: string[] }
   /** contentType: 'NEXT_SUGGESTION' (ライブテスト 2026-12-12 で実測) */
@@ -309,6 +346,11 @@ export interface ThreadOptions {
   heartbeatIntervalMs?: number
   /** 受信キューの上限。溢れたら古いものから捨てる。default: 1000 */
   maxQueueSize?: number
+  /**
+   * スレッド作成時に返った ThreadData 全体 (M17)。User.createThread /
+   * fromShared が自動で入れる。Thread.connect 直では null のことがある。
+   */
+  data?: ThreadData
   /** 紐付くシナリオエージェントID（uploadFileのagentIdに使う） */
   scenarioAgentId?: string
   /** 送信ペイロードの既定値（sendMessageで上書き可） */
@@ -316,7 +358,20 @@ export interface ThreadOptions {
   countryCode?: string
   city?: string
   timezoneString?: string
-  explicitSearch?: 'AUTO' | 'ON' | 'OFF' | (string & {})
+  /**
+   * 明示検索。'ON' はサーバーに拒否される (4000101 Invalid request format、
+   * ライブ検証 D1/D2aで2回再現) ため型から外し、実行時も 'AUTO' に寄せる。
+   * 'OFF' は未検証だが拒否は観測されていないため残す。
+   */
+  explicitSearch?: 'AUTO' | 'OFF' | (string & {})
+  /**
+   * 無受信タイムアウト (ms)。sendMessageのresponseTimeoutMsが無ければこちらを使う。
+   * default: 120000。0で無効。
+   * 既定無効だったため、生成中の切断後にサーバーが再開しないと
+   * generatorが永久に終わらずsendChainも握ったままになった (#12, ライブ検証I2)。
+   * deep-thinkやファイル添付でも通常は数十秒以内に応答があるため120秒とした。
+   */
+  responseTimeoutMs?: number
 }
 
 export interface SendMessageOptions {
@@ -329,11 +384,30 @@ export interface SendMessageOptions {
   countryCode?: string
   city?: string
   timezoneString?: string
-  explicitSearch?: 'AUTO' | 'ON' | 'OFF' | (string & {})
+  /** 'ON' はサーバーに拒否されるため型から外した (ThreadOptions参照)。 */
+  explicitSearch?: 'AUTO' | 'OFF' | (string & {})
   /** キャンセル用。abortすると生成を打ち切り、ソケットを閉じて再接続する
-   *  （サーバー側の生成停止APIは未確認のため、停止は保証されない） */
+   *  （サーバー側の生成停止APIは未確認のため、停止は保証されない）。
+   *  呼び出し側でsignalを持たない場合は `Thread.stop()` で同じ停止ができる (M13)。 */
   signal?: AbortSignal
-  /** 無受信タイムアウト (ms)。0/未指定で無効（deep-thinkは長くかかるため既定無効） */
+  /**
+   * 無受信タイムアウト (ms)。未指定ならスレッド既定値 (ThreadOptions.responseTimeoutMs、
+   * default 120000) を使う。0で無効。
+   */
+  responseTimeoutMs?: number
+}
+
+/** M10: 再試行のために保持する直近ターンの内容 (signal を除く) */
+interface StoredTurn {
+  mode: SendMessageOptions['mode']
+  contents: SendMessageOptions['contents']
+  /** 直近ターンのユーザーメッセージID。再試行は同じIDで送る (M10)。 */
+  messageId: string
+  language?: string
+  countryCode?: string
+  city?: string
+  timezoneString?: string
+  explicitSearch?: SendMessageOptions['explicitSearch']
   responseTimeoutMs?: number
 }
 
@@ -360,7 +434,10 @@ export class Thread {
   #reconnectAttempt = 0
   #sendChain: Promise<void> = Promise.resolve()
   #heartbeat: ReturnType<typeof setInterval> | null = null
-  #opts: Required<Omit<ThreadOptions, 'scenarioAgentId'>> & { scenarioAgentId?: string }
+  #opts: Required<Omit<ThreadOptions, 'scenarioAgentId' | 'data'>> & {
+    scenarioAgentId?: string
+    data?: ThreadData
+  }
   readonly scenarioAgentId?: string
   #usage: UsageStats = {
     inputTokens: 0,
@@ -370,11 +447,19 @@ export class Thread {
     messages: 0,
   }
   #lastUsage: LastUsageStats = null
+  #droppedFrames = 0
+  /** createChatThread が返したスレッド全体のメタデータ (M17)。無ければ null */
+  #data: ThreadData | null = null
+  /** 直近に送信したターンの内容 (M10 再試行用)。未送信なら null */
+  #lastTurn: StoredTurn | null = null
+  /** 進行中のターンの停止用 (M13)。ターン外では null */
+  #turnAbort: AbortController | null = null
 
   constructor(id: string, user: User, ws?: WebSocket, opts?: ThreadOptions) {
     this.id = id
     this.#user = user
     this.scenarioAgentId = opts?.scenarioAgentId
+    this.#data = opts?.data ?? null
     this.#opts = {
       reconnectInitialDelayMs: opts?.reconnectInitialDelayMs ?? 500,
       reconnectMaxDelayMs: opts?.reconnectMaxDelayMs ?? 30_000,
@@ -386,7 +471,8 @@ export class Thread {
       countryCode: opts?.countryCode ?? 'JP',
       city: opts?.city ?? 'Nerima',
       timezoneString: opts?.timezoneString ?? 'Asia/Tokyo',
-      explicitSearch: opts?.explicitSearch ?? 'AUTO',
+      explicitSearch: normalizeExplicitSearch(opts?.explicitSearch),
+      responseTimeoutMs: opts?.responseTimeoutMs ?? 120_000,
     }
     if (ws) this.#attach(ws)
     if (this.#opts.heartbeatIntervalMs > 0) {
@@ -415,6 +501,60 @@ export class Thread {
     return this.#lastUsage ? { ...this.#lastUsage } : null
   }
 
+  /** JSON解析に失敗して捨てたWSフレーム数 (#29) */
+  get droppedFrames(): number {
+    return this.#droppedFrames
+  }
+
+  /** スレッド作成時にサーバーが返したメタデータ全体 (M17)。無ければ null */
+  get data(): ThreadData | null {
+    return this.#data ? { ...this.#data } : null
+  }
+
+  /** エージェント名 (ja優先)。メタデータが無ければ null */
+  get agentName(): string | null {
+    const n = this.#data?.scenarioAgentName
+    return n?.ja || n?.en || null
+  }
+
+  /** エージェントの説明文 (M17)。メタデータが無ければ null */
+  get agentDescription(): string | null {
+    return this.#data?.scenarioAgentDescription ?? null
+  }
+
+  /** エージェントのアイコンURL (M17)。メタデータが無ければ null */
+  get agentIcon(): string | null {
+    return this.#data?.scenarioAgentIcon ?? null
+  }
+
+  /** 新規スレッド時に表示されるエージェントの挨拶文 (M17)。ja優先、無ければ null */
+  get greeting(): string | null {
+    const g = this.#data?.scenarioAgentGreetingsMessage
+    if (!g || typeof g !== 'object') return null
+    const rec = g as Record<string, unknown>
+    for (const key of ['ja', 'en', 'zh', 'ko']) {
+      const v = rec[key]
+      if (typeof v === 'string' && v) return v
+    }
+    for (const v of Object.values(rec)) {
+      if (typeof v === 'string' && v) return v
+    }
+    return null
+  }
+
+  /** クイック質問 (M17)。ja優先、無ければ空配列 */
+  get quickQuestions(): unknown[] {
+    const map = this.#data?.quickQuestionsMap
+    if (map?.ja?.length) return [...map.ja]
+    if (this.#data?.quickQuestions?.length) return [...this.#data.quickQuestions]
+    return []
+  }
+
+  /** このスレッドで使える入力種別 (M17)。メタデータが無ければ空配列 */
+  get allowedInputTypes(): Array<'TEXT_INPUT' | 'IMAGE_INPUT' | 'VOICE_INPUT'> {
+    return this.#data?.allowedInputTypes ? [...this.#data.allowedInputTypes] : []
+  }
+
   get closed(): boolean {
     return this.#closed
   }
@@ -431,7 +571,10 @@ export class Thread {
       try {
         parsed = JSON.parse(e.data as string) as ChatResponseStream
       } catch {
-        return // 解析できないフレームは捨てる（ストリーム全体を落とさない）
+        // 解析できないフレームは捨てる（ストリーム全体を落とさない）。
+        // 捨てた数は数えておく (#29)。系統的な形状変化に気づけるように。
+        this.#droppedFrames++
+        return
       }
       const waiter = this.#waiters.find((w) => !w.cancelled)
       if (waiter) {
@@ -463,15 +606,23 @@ export class Thread {
   }
 
   async #openSocket(): Promise<WebSocket> {
+    if (this.#closed) throw new RakutenAIError('Thread is closed')
     const token = await this.#user.getAccessToken()
     const path = `/ws/v1/chat?deviceId=${encodeURIComponent(this.#user.deviceId)}`
     const url = await getSignedWsUrl(path, token)
+    // await中にclose()された場合はソケットを作らない (#2: 閉じたスレッドのリーク防止)
+    if (this.#closed) throw new RakutenAIError('Thread is closed')
     const ws = new WebSocket(url)
     // open前にハンドラを付ける (#11)
     this.#attach(ws)
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         cleanup()
+        // タイムアウト後に死んだソケットへ遅れてフレームが来ても、
+        // 新しい接続のものとして扱われないよう全ハンドラを外す (#30)。
+        ws.onmessage = null
+        ws.onerror = null
+        ws.onclose = null
         try {
           ws.close()
         } catch {}
@@ -507,6 +658,12 @@ export class Thread {
       }
     })
     // open後は通常のハンドラに戻す
+    if (this.#closed) {
+      try {
+        ws.close()
+      } catch {}
+      throw new RakutenAIError('Thread is closed')
+    }
     this.#attach(ws)
     return ws
   }
@@ -561,7 +718,7 @@ export class Thread {
             () =>
               reject(
                 new RakutenAIError(
-                  `Timed out waiting for WebSocket reconnection after ${this.#opts.connectTimeoutMs}ms`,
+                  `Timed out waiting for WebSocket connection after ${this.#opts.connectTimeoutMs}ms`,
                 ),
               ),
             this.#opts.connectTimeoutMs,
@@ -577,6 +734,8 @@ export class Thread {
    * 生のWebSocketを返す低レベルAPI。
    * 注意: open直後に届いたメッセージは呼び出し側がハンドラを付ける前に
    * 失われる可能性がある。通常は Thread.connect を使うこと。
+   * また、返されたソケットは全ハンドラが外れているため、open後のエラーは
+   * 呼び出し側がハンドラを付けるまで無音で見逃される。
    */
   static async connectWS(user: User, opts?: { timeoutMs?: number }): Promise<WebSocket> {
     const timeoutMs = opts?.timeoutMs ?? 30_000
@@ -617,7 +776,14 @@ export class Thread {
 
   static async connect(id: string, user: User, opts?: ThreadOptions): Promise<Thread> {
     const thread = new Thread(id, user, undefined, opts)
-    await thread.#waitConnected()
+    try {
+      await thread.#waitConnected()
+    } catch (err) {
+      // 接続確立前に失敗すると呼び出し側はThreadを受け取れずclose()できないため、
+      // ここで閉じて再接続ループとheartbeatを止める (#2)。
+      thread.close()
+      throw err
+    }
     return thread
   }
 
@@ -692,9 +858,60 @@ export class Thread {
    * 同一スレッドへの並行呼び出しは直列化される。
    * 途中でbreak/abortするとソケットを閉じて再接続する（サーバー側の
    * 生成停止は保証されない。残りの応答はreqMessageIdで読み飛ばす）。
+   * 直近ターンの再送は `retry()`、進行中の生成の停止は `stop()` を使うこと。
+   *
+   * 注意: 返されるイテレータは必ず最後まで消費するか `.return()` を呼ぶこと。
+   * 参照を捨てて放置すると、内部の送信ロックが解放されず後続の sendMessage が
+   * 永久に待たされる (`for await...break` は安全。`.return()` が呼ばれるため)。
+   * 応答をまとめて受け取りたい場合は `sendMessageCollect()` を使うこと (#3)。
    */
   async *sendMessage(message: SendMessageOptions): AsyncGenerator<SendMessageChunk> {
-    // 同一スレッドへの並行送信を直列化する（readerの奪い合い防止）
+    yield* this.#sendWithLock(message, false)
+  }
+
+  /**
+   * 直近のターンを `retry: true` を付けて再送する (M10)。
+   * サーバーは新規messageIdでの retry を INTERNAL_ERROR で拒否するため
+   * (2026-12-12 ライブ検証で3回再現)、直近ターンの messageId をそのまま
+   * 使って再送する。同じターンの再生成として扱われる。未送信なら
+   * INVALID_STATE。
+   */
+  async *retry(opts?: {
+    signal?: AbortSignal
+    responseTimeoutMs?: number
+  }): AsyncGenerator<SendMessageChunk> {
+    const last = this.#lastTurn
+    if (!last) {
+      throw new RakutenAIError('Thread.retry: no previous message to retry', {
+        code: 'INVALID_STATE',
+      })
+    }
+    yield* this.#sendWithLock(
+      { ...last, signal: opts?.signal, responseTimeoutMs: opts?.responseTimeoutMs },
+      true,
+      last.messageId,
+    )
+  }
+
+  /**
+   * 進行中の生成を止める (M13)。
+   * クライアント側の停止: 進行中のターンをabortし、ソケットを閉じて再接続する
+   * （従来のbreak/abortと同じ経路）。サーバー側の生成停止APIは未確認のため、
+   * サーバーが生成を止めたかは保証されない。進行中のターンが無ければ
+   * 何もせず false を返す。
+   */
+  stop(): boolean {
+    if (!this.#turnAbort) return false
+    this.#turnAbort.abort()
+    return true
+  }
+
+  /** 同一スレッドへの並行送信を直列化する（readerの奪い合い防止） */
+  async *#sendWithLock(
+    message: SendMessageOptions,
+    retry: boolean,
+    reuseMessageId?: string,
+  ): AsyncGenerator<SendMessageChunk> {
     let release!: () => void
     const prev = this.#sendChain
     this.#sendChain = new Promise<void>((resolve) => {
@@ -702,21 +919,61 @@ export class Thread {
     })
     await prev
     try {
-      yield* this.#sendMessageLocked(message)
+      yield* this.#sendMessageLocked(message, retry, reuseMessageId)
     } finally {
       release()
     }
   }
 
-  async *#sendMessageLocked(message: SendMessageOptions): AsyncGenerator<SendMessageChunk> {
+  /**
+   * `sendMessage` を最後まで消費して全chunkを配列で返す。
+   * イテレータを放置して送信ロックを握りっぱなしにする事故 (#3) を防ぐための
+   * 非ジェネレータ版。途中で打ち切りたい場合は `signal` でabortすること。
+   */
+  async sendMessageCollect(message: SendMessageOptions): Promise<SendMessageChunk[]> {
+    const chunks: SendMessageChunk[] = []
+    for await (const chunk of this.sendMessage(message)) chunks.push(chunk)
+    return chunks
+  }
+
+  async *#sendMessageLocked(
+    message: SendMessageOptions,
+    retry: boolean,
+    reuseMessageId?: string,
+  ): AsyncGenerator<SendMessageChunk> {
     if (this.#closed) throw new RakutenAIError('Thread is closed')
-    if (!message.contents?.length) {
-      throw new RakutenAIError('sendMessage: contents must not be empty', {
+    if (!Array.isArray(message.contents) || !message.contents.length) {
+      throw new RakutenAIError('sendMessage: contents must be a non-empty array', {
         code: 'INVALID_ARGUMENT',
       })
     }
-    if (message.signal?.aborted) throw abortReason(message.signal)
-    const userMessageId = crypto.randomUUID()
+    // 再試行 (M10) は直近ターンの messageId を再利用する。新規IDだと
+    // サーバーが INTERNAL_ERROR で拒否する (2026-12-12 ライブ検証)。
+    const userMessageId = reuseMessageId ?? crypto.randomUUID()
+    // 再試行 (M10) 用に直近ターンを保持する。signal は保持しない。
+    this.#lastTurn = {
+      mode: message.mode,
+      contents: message.contents.map((c) => ({ ...c })),
+      messageId: userMessageId,
+      language: message.language,
+      countryCode: message.countryCode,
+      city: message.city,
+      timezoneString: message.timezoneString,
+      explicitSearch: message.explicitSearch,
+      responseTimeoutMs: message.responseTimeoutMs,
+    }
+    // 停止 (M13) 用の内部AbortController。呼び出し側のsignalはここへ中継する。
+    const turnAbort = new AbortController()
+    this.#turnAbort = turnAbort
+    let forwardAbort: (() => void) | undefined
+    if (message.signal) {
+      if (message.signal.aborted) {
+        this.#turnAbort = null
+        throw abortReason(message.signal)
+      }
+      forwardAbort = () => turnAbort.abort(abortReason(message.signal!))
+      message.signal.addEventListener('abort', forwardAbort, { once: true })
+    }
     const messageIds: string[] = [userMessageId]
     const payload = JSON.stringify({
       message: {
@@ -753,12 +1010,14 @@ export class Thread {
               }
               throw new RakutenAIError('Unsupported content type')
             }),
-            retry: false,
+            retry,
             debug: false,
             timezoneString: message.timezoneString ?? this.#opts.timezoneString,
             countryCode: message.countryCode ?? this.#opts.countryCode,
             city: message.city ?? this.#opts.city,
-            explicitSearch: message.explicitSearch ?? this.#opts.explicitSearch,
+            explicitSearch: normalizeExplicitSearch(
+              message.explicitSearch ?? this.#opts.explicitSearch,
+            ),
           },
         },
         metadata: { messageId: userMessageId, timestamp: Date.now() },
@@ -771,13 +1030,22 @@ export class Thread {
       if (!ws || ws.readyState !== WS_OPEN) {
         throw new RakutenAIError('WebSocket is not open')
       }
-      ws.send(payload)
+      // wait後にソケットが閉じているとInvalidStateErrorが素で漏れる (#13)。
+      // 呼び出し側がRakutenAIErrorでcatchできるよう正規化する。
+      try {
+        ws.send(payload)
+      } catch (err) {
+        throw normalizeError(err, 'WebSocket send failed')
+      }
     }
 
     let seenDisconnectGen = this.#disconnectGen
     let acked = false
     let resent = false
     let completed = false
+    // 既定の無受信タイムアウト (#12)。ACK済みで切断後にサーバーが再開しなくても
+    // ここで打ち切られ、generatorが終わってsendChainが解放される。
+    const responseTimeoutMs = message.responseTimeoutMs ?? this.#opts.responseTimeoutMs
     try {
       await sendPayload()
       while (true) {
@@ -786,7 +1054,7 @@ export class Thread {
           yield { type: 'disconnected' } as const
           return
         }
-        if (message.signal?.aborted) throw abortReason(message.signal)
+        if (turnAbort.signal.aborted) throw abortReason(turnAbort.signal)
         const next = this.#nextMessage()
         const disconnect = this.#onDisconnect(seenDisconnectGen)
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined
@@ -798,38 +1066,32 @@ export class Thread {
           ),
           disconnect.promise.then(() => ({ kind: 'disconnected' })),
         ]
-        if (message.responseTimeoutMs && message.responseTimeoutMs > 0) {
+        if (responseTimeoutMs && responseTimeoutMs > 0) {
           racers.push(
             new Promise((resolve) => {
-              timeoutTimer = setTimeout(
-                () => resolve({ kind: 'timeout' }),
-                message.responseTimeoutMs,
-              )
+              timeoutTimer = setTimeout(() => resolve({ kind: 'timeout' }), responseTimeoutMs)
             }),
           )
         }
-        if (message.signal) {
-          racers.push(
-            new Promise((resolve) => {
-              onAbort = () => resolve({ kind: 'aborted' })
-              message.signal!.addEventListener('abort', onAbort, { once: true })
-            }),
-          )
-        }
+        racers.push(
+          new Promise((resolve) => {
+            onAbort = () => resolve({ kind: 'aborted' })
+            turnAbort.signal.addEventListener('abort', onAbort, { once: true })
+          }),
+        )
         const result = await Promise.race(racers)
         if (timeoutTimer) clearTimeout(timeoutTimer)
-        if (onAbort) message.signal?.removeEventListener('abort', onAbort)
+        if (onAbort) turnAbort.signal.removeEventListener('abort', onAbort)
         disconnect.cancel()
         if (result.kind === 'timeout') {
           next.cancel()
-          throw new RakutenAIError(
-            `No response from server for ${message.responseTimeoutMs}ms`,
-            { code: 'TIMEOUT' },
-          )
+          throw new RakutenAIError(`No response from server for ${responseTimeoutMs}ms`, {
+            code: 'TIMEOUT',
+          })
         }
         if (result.kind === 'aborted') {
           next.cancel()
-          throw abortReason(message.signal!)
+          throw abortReason(turnAbort.signal)
         }
         if (result.kind === 'disconnected') {
           next.cancel()
@@ -910,22 +1172,25 @@ export class Thread {
                   const text =
                     typeof content.textData?.text === 'string' ? content.textData.text : ''
                   if (action === 'EVENT') {
-                    if (text === '思考中...') yield { type: 'reasoning-start' } as const
+                    // サーバーの思考中表示は言語で変わる ('思考中...' / 'Thinking...' 等)。
+                    // 言語固定のリテラル比較では他ロケールでreasoning-startが出ない (#8)。
+                    if (/思考中|考え中|thinking/i.test(text))
+                      yield { type: 'reasoning-start' } as const
                     else if (text) yield { type: 'event', text } as const
                     continue
                   }
+                  // 空deltaは出さない (#24)。空でもtext-startを誘発してしまうため。
+                  if (!text) continue
                   yield { type: 'text-delta', text } as const
                   break
                 }
-                case 'SUMMARY_TEXT':
-                  yield {
-                    type: 'reasoning-delta',
-                    text:
-                      typeof content.textData?.text === 'string'
-                        ? content.textData.text
-                        : '',
-                  } as const
+                case 'SUMMARY_TEXT': {
+                  const text =
+                    typeof content.textData?.text === 'string' ? content.textData.text : ''
+                  if (!text) break
+                  yield { type: 'reasoning-delta', text } as const
                   break
+                }
                 case 'OUTPUT_IMAGE': {
                   const gens = Array.isArray(content.outputImageData?.imageGens)
                     ? content.outputImageData.imageGens
@@ -965,13 +1230,31 @@ export class Thread {
                   }
                   break
                 }
-                case 'ANNOTATION':
-                  yield {
-                    type: 'annotation',
-                    data:
-                      content && typeof content === 'object' ? content : { value: content },
-                  } as const
+                case 'ANNOTATION': {
+                  // annotationData.annotations[] を型付きで渡す (ライブ実測 D2b)。
+                  // 形状が壊れている要素は落とし、欠けた数値は -1 (実測値) で補う。
+                  const raw = Array.isArray(content.annotationData?.annotations)
+                    ? content.annotationData.annotations
+                    : []
+                  const annotations: AnnotationItem[] = []
+                  for (const a of raw) {
+                    if (!a || typeof a !== 'object') continue
+                    const item = a as Record<string, unknown>
+                    if (typeof item.url !== 'string' || typeof item.title !== 'string')
+                      continue
+                    annotations.push({
+                      ...item,
+                      url: item.url,
+                      title: item.title,
+                      startIndex:
+                        typeof item.startIndex === 'number' ? item.startIndex : -1,
+                      endIndex: typeof item.endIndex === 'number' ? item.endIndex : -1,
+                      type: typeof item.type === 'string' ? item.type : '',
+                    })
+                  }
+                  yield { type: 'annotation', annotations } as const
                   break
+                }
                 case 'FOLLOWUP_FILTERS':
                   yield {
                     type: 'followup-filters',
@@ -1082,6 +1365,8 @@ export class Thread {
         }
       }
     } finally {
+      if (this.#turnAbort === turnAbort) this.#turnAbort = null
+      if (forwardAbort) message.signal?.removeEventListener('abort', forwardAbort)
       if (!completed && !this.#closed) {
         // break/abort/タイムアウト等で打ち切られた場合:
         // サーバー側の生成停止APIは未確認のため、ソケットを閉じて
@@ -1181,6 +1466,7 @@ export class Thread {
     return Thread.connect(threadData.id, user, {
       ...opts,
       scenarioAgentId: shareData.scenarioAgentId,
+      data: threadData,
     })
   }
 }

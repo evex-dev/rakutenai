@@ -37,7 +37,17 @@ export class RakutenAIError extends Error {
 /** トークン無効系のエラーかどうか (#13/#15)。リフレッシュ+リトライの判定に使う。 */
 export function isTokenInvalidError(err: unknown): boolean {
   if (err instanceof RakutenAIError) {
-    if (err.status === 401 || err.code === '4010300') return true
+    // 業務コード '4010300' / HTTP 401 はトークン無効そのもの。
+    // '4000300' も同様 (refreshのライブ実測 A3a: "Invalid access token")。
+    if (err.code === '4010300' || err.code === '4000300' || err.status === 401) return true
+    // メッセージマッチは401/403のときに限る (#14)。400等の業務エラーが
+    // "unauthorized" を含むだけで、非冪等な処理をリフレッシュ+再送すると
+    // 二重実行になる (createThread等)。
+    if (err.status === 403) {
+      return /invalid token|token validation failed|unauthorized/i.test(err.message)
+    }
+    if (err.status !== undefined) return false
+    // ステータス不明の場合のみ従来通りメッセージで判定する。
   }
   const message = err instanceof Error ? err.message : String(err)
   return /invalid token|token validation failed|unauthorized/i.test(message)
@@ -467,14 +477,17 @@ export async function createChatThread(
 }
 
 export interface UploadFileResponse {
+  /** 検証済み: 常に返る */
   originalFilename: string
-  objectKey: string
   fileId: string
-  openaiFileId: string
-  azureFileId: string
-  bytes: number
   fileUrl: string
-  id: string
+  /** 以下はサーバーが省略することがあるため任意 (#9)。未検証のまま必須と
+   *  宣言すると、欠落時に string/number 型の undefined を読んでしまう。 */
+  objectKey?: string
+  openaiFileId?: string
+  azureFileId?: string
+  bytes?: number
+  id?: string
 }
 
 export async function uploadFile(
@@ -595,6 +608,11 @@ export async function createShare(
       code: 'INVALID_ARGUMENT',
     })
   }
+  if (!requestData.messageIds.every((id) => typeof id === 'string' && id)) {
+    throw new RakutenAIError('createShare: messageIds must be non-empty strings', {
+      code: 'INVALID_ARGUMENT',
+    })
+  }
   const endpoint = '/api/v1/share/create'
   const { data } = await apiRequest(
     `${BASE_URL}${endpoint}`,
@@ -671,6 +689,11 @@ export async function deleteMessages(
   opts?: RequestOptions,
 ): Promise<boolean> {
   if (!requestData.messageIdList?.length) return true
+  if (!requestData.messageIdList.every((id) => typeof id === 'string' && id)) {
+    throw new RakutenAIError('deleteMessages: messageIdList must be non-empty strings', {
+      code: 'INVALID_ARGUMENT',
+    })
+  }
   const endpoint = '/api/v2/thread/messages'
   const { data } = await apiRequest(
     `${BASE_URL}${endpoint}`,
