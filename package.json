@@ -3,10 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --watch --experimental-strip-types example/server.ts",
-    "example": "node --experimental-strip-types example/server.ts",
+    "example": "node --experimental-strip-types example/client.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types example/client.ts"
+    "test": "node --test --test-timeout=10000 --experimental-strip-types test/chat.test.ts test/audit.test.ts"
   },
   "devDependencies": {
     "@ai-sdk/provider": "^4.0.7",
