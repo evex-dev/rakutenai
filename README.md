@@ -37,26 +37,23 @@ thread.close()
 `annotation` / `followup-filters` / `next-suggestion` / `agent-step` / `unknown` / `usage` /
 `notification` / `error` / `disconnected` / `done`
 
-ファイル・画像の添付:
+エージェント一覧 (M1):
 
 ```ts
-const file = await thread.uploadFile({ file: new File(['hello'], 'hello.txt') })
-for await (const chunk of thread.sendMessage({
-  mode: 'USER_INPUT',
-  contents: [
-    { type: 'text', text: 'このファイルを読んで' },
-    { type: 'file', file },
-  ],
-})) { /* ... */ }
+const agents = await user.listAgents({ pageNum: 0, pageSize: 20 }) // 全14件
+const rakuten = await user.listRakutenAgents() // 楽天系4件
+const sections = await user.listAgentSections() // All / Rakuten / Learning / Entertainment
+const ids = await user.getScenarioIds() // DEFAULT_AGENT_ID 等16件
+const found = await user.searchAgents('楽天')
+const favs = await user.listFavorites() // 匿名は空
+// 各エージェントに greetingsMessage / quickQuestionsMap / displayNames が入る
+const thread = await user.createThread({ scenarioAgentId: ids.RAKUTEN_TRAVEL_AGENT_ID })
 ```
 
-Vercel AI SDK のプロバイダとしても使える（`streamText` / `generateText` 両対応）:
+スレッド一覧（サーバー保存分。匿名は空、ログイン後に履歴が入る）:
 
 ```ts
-import { rakutenAI } from '@evex/rakutenai'
-import { streamText } from 'ai'
-
-const result = streamText({ model: rakutenAI('normal'), prompt: 'こんにちは！' })
+const threads = await user.listThreads({ pageSize: 20, pageNum: 0 })
 ```
 
 WebSocketは切断時に指数バックオフで自動再接続し、ACK前のメッセージは
@@ -103,7 +100,7 @@ for await (const chunk of thread.retry()) { /* 直近ターンを retry:true で
 thread.stop() // 進行中の生成を止める（クライアント側。サーバー側の停止APIは未確認）
 ```
 
-注意: `stop()` は進行中のターンをabortしてソケットを閉じる従来の経路で、サーバーが生成を止めたかは保証されない。ライブ検証では生成開始3秒後の `stop()` で即 `AbortError` になり、その後同じスレッドで送信できた。エージェント一覧 (`User.listAgents`) は、対応するエンドポイントが見つかっていないため未実装 (M1)。
+注意: `stop()` は進行中のターンをabortしてソケットを閉じる従来の経路で、サーバーが生成を止めたかは保証されない。ライブ検証では生成開始3秒後の `stop()` で即 `AbortError` になり、その後同じスレッドで送信できた。
 
 注意:
 - 生成の途中キャンセル（break/abort）はソケットを閉じて再接続する。

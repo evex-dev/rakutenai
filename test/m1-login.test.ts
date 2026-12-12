@@ -186,3 +186,58 @@ test('署名: パラメータ有りと無しで署名が変わる', async () => 
 
 // ---------- M1 エージェント一覧 ----------
 
+test('M1: listAgents が匿名で一覧を返し、greeting/quickQuestions が入る', async () => {
+  const user = await User.create()
+  const page = await user.listAgents({ pageNum: 0, pageSize: 20 })
+  assert.equal(page.totalElements, 1)
+  const agent = page.content[0]!
+  assert.equal(agent.id, '685b7354b3f6225670d83252')
+  assert.equal(agent.name, 'Dating Advisor')
+  assert.equal(agent.displayNames?.ja, '恋愛アドバイザー')
+  assert.equal(agent.greetingsMessage?.ja, 'こんにちは～')
+  assert.deepEqual(agent.quickQuestionsMap?.ja, ['最近何か悩んでいることがありますか？'])
+  // クエリ文字列がURLに入っていること（署名バグ修正の呼び出し側）
+  const call = fetchCalls.find((c) => c.url.includes('/agent/scenario/all'))!
+  assert.ok(call.url.includes('pageNum=0') && call.url.includes('pageSize=20'))
+  assert.ok(call.headers['X-Signature'])
+})
+
+test('M1: listRakutenAgents / listAgentSections / getScenarioIds', async () => {
+  const user = await User.create()
+  const rak = await user.listRakutenAgents()
+  assert.equal(rak.totalElements, 4)
+  assert.equal(rak.content[0]!.rakuten, true)
+  const sections = await user.listAgentSections()
+  assert.equal(sections.totalElements, 4)
+  const section = sections.content[0]!
+  assert.equal(section.sectionId, '68f9f5d85960fe8ae0101f7a')
+  assert.equal(section.scenarioAgents[0]!.scenarioAgentId, '685b7354b3f6225670d83252')
+  const ids = await user.getScenarioIds()
+  assert.equal(ids.DEFAULT_AGENT_ID, '6812e64f9dfaf301f7000001')
+  assert.equal(ids.RAKUTEN_MUSIC_AGENT_ID, '6853abd9c2f9ad0fe7811b94')
+})
+
+test('M1: searchAgents は空contentでもエラーにしない（ライブ実測の挙動）', async () => {
+  const user = await User.create()
+  const page = await user.searchAgents('楽天')
+  assert.equal(page.totalElements, 1)
+  assert.deepEqual(page.content, [])
+  await assert.rejects(user.searchAgents(''), (e: unknown) => e instanceof RakutenAIError)
+})
+
+test('M1: listFavorites は匿名で空', async () => {
+  const user = await User.create()
+  const page = await user.listFavorites()
+  assert.equal(page.totalElements, 0)
+  assert.deepEqual(page.content, [])
+})
+
+test('履歴: listThreads は匿名で空ページを返す', async () => {
+  const user = await User.create()
+  const page = await user.listThreads({ pageSize: 5, pageNum: 0 })
+  assert.equal(page.totalElements, 0)
+  assert.deepEqual(page.content, [])
+})
+
+// ---------- ログイン ----------
+

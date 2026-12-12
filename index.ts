@@ -2,10 +2,15 @@ export * from './ai.ts'
 export * from './chat.ts'
 export { isTokenInvalidError, generateDeviceID } from './core/types.ts'
 export type {
+  AgentPage,
+  AgentSection,
   AuthTokens,
   CreateShareRequest,
   CreateShareResponse,
   CreateThreadRequest,
+  PageParams,
+  ScenarioAgent,
+  ScenarioIds,
   ShareData,
   ShareMessageContent,
   ThreadData,

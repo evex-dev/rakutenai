@@ -177,6 +177,332 @@ function requireRecord(data: unknown, ctx: string): Record<string, unknown> {
   return data
 }
 
+// ---------- エージェント一覧 (M1) ----------
+
+/** シナリオエージェント1件。詳細は一覧レスポンス自体に含まれる。 */
+export interface ScenarioAgent {
+  id: string
+  name: string
+  displayNames?: Record<string, string>
+  menuNames?: Record<string, string>
+  description?: string
+  displayDescriptions?: Record<string, string>
+  /** 言語コード → あいさつ文 */
+  greetingsMessage?: Record<string, string>
+  icon?: string
+  mobileIcon?: string
+  tags?: string[]
+  lang?: string
+  accessType?: string
+  official?: boolean
+  createdBy?: string
+  createdAt?: number
+  updatedBy?: string
+  updatedAt?: number
+  mobileHomePageScore?: number
+  allowedInputTypes?: string[]
+  /** 言語コード → 提案質問の配列 */
+  quickQuestionsMap?: Record<string, unknown[]>
+  rakuten?: boolean
+  safetyGuardrailApplied?: boolean
+  [key: string]: unknown
+}
+
+/** ページング付き一覧レスポンスの共通形。 */
+export interface AgentPage<T = ScenarioAgent> {
+  content: T[]
+  totalElements: number
+  totalPages: number
+  number: number
+  size: number
+  numberOfElements: number
+  first: boolean
+  last: boolean
+  empty: boolean
+}
+
+/** エージェントのセクション（All / Rakuten / Learning / Entertainment 等）。 */
+export interface AgentSection {
+  sectionId: string
+  sectionName?: string | Record<string, string>
+  scenarioAgents: Array<Record<string, unknown> & { scenarioAgentId?: string; id?: string }>
+  [key: string]: unknown
+}
+
+/** scenario-ids レスポンス。キーは `*_AGENT_ID` 形式。 */
+export type ScenarioIds = Record<string, string>
+
+export interface PageParams {
+  pageNum?: number
+  pageSize?: number
+}
+
+function pageParams(params?: PageParams): Record<string, string> {
+  return {
+    pageNum: String(params?.pageNum ?? 0),
+    pageSize: String(params?.pageSize ?? 20),
+  }
+}
+
+function validateAgentPage(data: unknown, ctx: string): AgentPage {
+  const rec = requireRecord(data, ctx)
+  if (!Array.isArray(rec.content)) {
+    throw new RakutenAIError(`${ctx}: content is not an array`, { code: 'INVALID_RESPONSE' })
+  }
+  const agents = rec.content.map((c) => {
+    const item = requireRecord(c, ctx)
+    // id は `id` または `scenarioAgentId`。欠けたら後段で掴む前に落とす
+    const id =
+      typeof item.id === 'string' && item.id
+        ? item.id
+        : typeof item.scenarioAgentId === 'string' && item.scenarioAgentId
+          ? item.scenarioAgentId
+          : null
+    if (!id) {
+      throw new RakutenAIError(`${ctx}: agent item has no id`, { code: 'INVALID_RESPONSE' })
+    }
+    return { ...item, id } as unknown as ScenarioAgent
+  })
+  return {
+    content: agents,
+    totalElements: typeof rec.totalElements === 'number' ? rec.totalElements : agents.length,
+    totalPages: typeof rec.totalPages === 'number' ? rec.totalPages : 0,
+    number: typeof rec.number === 'number' ? rec.number : 0,
+    size: typeof rec.size === 'number' ? rec.size : agents.length,
+    numberOfElements:
+      typeof rec.numberOfElements === 'number' ? rec.numberOfElements : agents.length,
+    first: rec.first === true,
+    last: rec.last === true,
+    empty: rec.empty === true || agents.length === 0,
+  }
+}
+
+/** 全シナリオエージェント一覧。匿名でも取得できる。 */
+export async function listAllAgents(
+  deviceId: string,
+  token: string,
+  params?: PageParams,
+  opts?: RequestOptions,
+): Promise<AgentPage> {
+  const { data } = await signedQueryGet(
+    deviceId,
+    token,
+    '/api/v1/agent/scenario/all',
+    pageParams(params),
+    opts,
+    'Failed to list agents',
+    (d) => validateAgentPage(d, 'listAllAgents'),
+  )
+  return data
+}
+
+/** 楽天系シナリオエージェント一覧（Music / Japan Living Assistant / Travel / Ichiba）。 */
+export async function listRakutenAgents(
+  deviceId: string,
+  token: string,
+  params?: PageParams,
+  opts?: RequestOptions,
+): Promise<AgentPage> {
+  const { data } = await signedQueryGet(
+    deviceId,
+    token,
+    '/api/v1/agent/scenario/rakuten',
+    pageParams(params),
+    opts,
+    'Failed to list Rakuten agents',
+    (d) => validateAgentPage(d, 'listRakutenAgents'),
+  )
+  return data
+}
+
+/** セクション別エージェント一覧（All / Rakuten / Learning / Entertainment）。 */
+export async function listAgentSections(
+  deviceId: string,
+  token: string,
+  params?: PageParams,
+  opts?: RequestOptions,
+): Promise<AgentPage<AgentSection>> {
+  const { data } = await signedQueryGet(
+    deviceId,
+    token,
+    '/api/v1/agent/scenario/section-scenario-agents',
+    pageParams(params),
+    opts,
+    'Failed to list agent sections',
+    (d) => {
+      const rec = requireRecord(d, 'listAgentSections')
+      if (!Array.isArray(rec.content)) {
+        throw new RakutenAIError('listAgentSections: content is not an array', {
+          code: 'INVALID_RESPONSE',
+        })
+      }
+      const sections = rec.content.map((c) => {
+        const item = requireRecord(c, 'listAgentSections')
+        if (typeof item.sectionId !== 'string' || !item.sectionId) {
+          throw new RakutenAIError('listAgentSections: section has no sectionId', {
+            code: 'INVALID_RESPONSE',
+          })
+        }
+        if (!Array.isArray(item.scenarioAgents)) {
+          throw new RakutenAIError('listAgentSections: scenarioAgents is not an array', {
+            code: 'INVALID_RESPONSE',
+          })
+        }
+        return item as unknown as AgentSection
+      })
+      return {
+        content: sections,
+        totalElements:
+          typeof rec.totalElements === 'number' ? rec.totalElements : sections.length,
+        totalPages: typeof rec.totalPages === 'number' ? rec.totalPages : 0,
+        number: typeof rec.number === 'number' ? rec.number : 0,
+        size: typeof rec.size === 'number' ? rec.size : sections.length,
+        numberOfElements:
+          typeof rec.numberOfElements === 'number' ? rec.numberOfElements : sections.length,
+        first: rec.first === true,
+        last: rec.last === true,
+        empty: rec.empty === true || sections.length === 0,
+      }
+    },
+  )
+  return data
+}
+
+/** 既知のエージェントID一覧（DEFAULT_AGENT_ID 等）。 */
+export async function getScenarioIds(
+  deviceId: string,
+  token: string,
+  opts?: RequestOptions,
+): Promise<ScenarioIds> {
+  const { data } = await signedQueryGet(
+    deviceId,
+    token,
+    '/api/v1/agent/scenario-ids',
+    {},
+    opts,
+    'Failed to get scenario ids',
+    (d) => {
+      const rec = requireRecord(d, 'getScenarioIds')
+      for (const [k, v] of Object.entries(rec)) {
+        if (typeof v !== 'string') {
+          throw new RakutenAIError(`getScenarioIds: value of "${k}" is not a string`, {
+            code: 'INVALID_RESPONSE',
+          })
+        }
+      }
+      return rec as ScenarioIds
+    },
+  )
+  return data
+}
+
+/**
+ * 名前でエージェントを検索する。
+ * 注意（ライブ実測 2026-12-12）: `query=楽天` は totalElements=1 を返すが
+ * content は空だった。サーバー側のページング挙動が未解明のため、返却は
+ * ページオブジェクトのままにし、content が空でもエラーにしない。
+ */
+export async function searchAgentsByName(
+  deviceId: string,
+  token: string,
+  query: string,
+  params?: PageParams,
+  opts?: RequestOptions,
+): Promise<AgentPage> {
+  if (!query) {
+    throw new RakutenAIError('searchAgentsByName: query must not be empty', {
+      code: 'INVALID_ARGUMENT',
+    })
+  }
+  const { data } = await signedQueryGet(
+    deviceId,
+    token,
+    '/api/v1/agent/scenario/search/name',
+    { query, ...pageParams(params) },
+    opts,
+    'Failed to search agents',
+    (d) => validateAgentPage(d, 'searchAgentsByName'),
+  )
+  return data
+}
+
+/** お気に入りエージェント一覧。匿名は空（"No favorites found"）。 */
+export async function listFavorites(
+  deviceId: string,
+  token: string,
+  params?: PageParams,
+  opts?: RequestOptions,
+): Promise<AgentPage> {
+  const { data } = await signedQueryGet(
+    deviceId,
+    token,
+    '/api/v1/favorites',
+    pageParams(params),
+    opts,
+    'Failed to list favorites',
+    (d) => validateAgentPage(d, 'listFavorites'),
+  )
+  return data
+}
+
+// ---------- スレッド一覧 / 履歴 ----------
+
+/** サーバーに保存された自分のスレッド一覧。匿名は空（totalElements: 0）。 */
+export async function listUserThreads(
+  deviceId: string,
+  token: string,
+  params?: PageParams & { type?: string },
+  opts?: RequestOptions,
+): Promise<AgentPage<ThreadData>> {
+  const query: Record<string, string> = pageParams(params)
+  if (params?.type) query.type = params.type
+  const { data } = await signedQueryGet(
+    deviceId,
+    token,
+    '/api/v1/thread/user',
+    query,
+    opts,
+    'Failed to list threads',
+    (d) => {
+      const rec = requireRecord(d, 'listUserThreads')
+      if (!Array.isArray(rec.content)) {
+        throw new RakutenAIError('listUserThreads: content is not an array', {
+          code: 'INVALID_RESPONSE',
+        })
+      }
+      const threads = rec.content.map((c) => {
+        const item = requireRecord(c, 'listUserThreads')
+        const id =
+          typeof item.id === 'string' && item.id
+            ? item.id
+            : typeof item.threadId === 'string' && item.threadId
+              ? item.threadId
+              : null
+        if (!id) {
+          throw new RakutenAIError('listUserThreads: thread has no id', {
+            code: 'INVALID_RESPONSE',
+          })
+        }
+        return { ...item, id, threadId: (item.threadId as string) ?? id } as unknown as ThreadData
+      })
+      return {
+        content: threads,
+        totalElements:
+          typeof rec.totalElements === 'number' ? rec.totalElements : threads.length,
+        totalPages: typeof rec.totalPages === 'number' ? rec.totalPages : 0,
+        number: typeof rec.number === 'number' ? rec.number : 0,
+        size: typeof rec.size === 'number' ? rec.size : threads.length,
+        numberOfElements:
+          typeof rec.numberOfElements === 'number' ? rec.numberOfElements : threads.length,
+        first: rec.first === true,
+        last: rec.last === true,
+        empty: rec.empty === true || threads.length === 0,
+      }
+    },
+  )
+  return data
+}
+
 export interface AuthTokens {
   accessToken: string
   refreshToken: string
