@@ -13,6 +13,7 @@ try {
       console.log('\n[usage]', chunk.usage, 'total:', chunk.totalUsage)
     } else if (chunk.type === 'error') {
       console.error('\n[error]', chunk.code, chunk.message)
+      process.exitCode = 1
     }
   }
   console.log()

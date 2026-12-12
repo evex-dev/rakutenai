@@ -54,15 +54,36 @@ export type ChatResponseStream = {
                       }
                     }
                   | {
-                      // #1: 形状未確定のため生データを許容する
+                      // ライブテスト (2026-12-12, audit2c D2b) で実測:
+                      // annotationData.annotations[] は {url, title, startIndex,
+                      // endIndex, type, snippet, iconUrl, defaultIconUrl, domainName}。
+                      // startIndex/endIndexは実測では常に-1 (本文中の出典位置は入らない)。
                       contentType: 'ANNOTATION'
-                      annotationData?: Record<string, unknown>
+                      annotationData?: {
+                        annotations?: Array<{
+                          url: string
+                          title: string
+                          startIndex: number
+                          endIndex: number
+                          type: string
+                          snippet?: string
+                          iconUrl?: string
+                          defaultIconUrl?: string
+                          domainName?: string
+                          [key: string]: unknown
+                        }>
+                      }
                       [key: string]: unknown
                     }
                   | {
                       // #21
                       contentType: 'FOLLOWUP_FILTERS'
                       followupFiltersData: { filters: string[] }
+                    }
+                  | {
+                      // ライブテスト (2026-12-12) で実測: フォローアップ提案
+                      contentType: 'NEXT_SUGGESTION'
+                      nextSuggestionData: { followups: string[] }
                     }
                   | {
                       // #24/#25
@@ -118,35 +139,6 @@ export type ChatResponseStream = {
               }
             | {
                 chatResponseType: 'AI_ANSWER'
-                chatResponseStatus: 'APPEND'
-                threadId: string
-                messageId: string
-                reqMessageId: string
-                language: string
-                contents: {
-                  contentType: 'OUTPUT_IMAGE'
-                  outputImageData: {
-                    imageGens: { // 配列だけど生成は1回1枚? 複数の画像があっても区別不可
-                      thumbnail: string // 生成中のプレビューのURL
-                      preview?: string // 生成完了した画像のURL
-                      index: number // 0から始まる
-                      total: number // indexの最大+1 === total
-                      width: number
-                      height: number
-                    }[]
-                    // NOTE: APIサーバーは何故か画像を application/octect-stream で返す
-                  }
-                }[]
-                trace: {
-                  id: string
-                }
-                chatLimitExceeded: boolean
-                retry: boolean
-                isStopped: boolean
-                timestamp: number
-              }
-            | {
-                chatResponseType: 'AI_ANSWER'
                 chatResponseStatus: 'DONE'
                 threadId: string
                 messageId: string
@@ -189,7 +181,8 @@ export type ChatResponseStream = {
             id: string
             scenarioAgentId: string
             scenarioAgentName: {
-              en: 'Rakuten AI'
+              en: string
+              [key: string]: string
             }
             scenarioAgentDescription: string
             scenarioAgentDisplayDescriptions: {
@@ -198,18 +191,18 @@ export type ChatResponseStream = {
               ja: string
             }
             scenarioAgentIcon: string
-            scenarioAgentCreatedBy: 'Official'
-            title: 'Chat with Rakuten AI'
-            pin: false
+            scenarioAgentCreatedBy: string
+            title: string
+            pin: boolean
             lastOperationTime: number
             createdAt: number
             updatedAt: number
-            allowedInputTypes: ['TEXT_INPUT', 'IMAGE_INPUT', 'VOICE_INPUT']
+            allowedInputTypes: Array<'TEXT_INPUT' | 'IMAGE_INPUT' | 'VOICE_INPUT'>
             quickQuestionsMap: {
-              ko: []
-              ja: []
-              en: []
-              zh: []
+              ko: unknown[]
+              ja: unknown[]
+              en: unknown[]
+              zh: unknown[]
             }
             threadMode: 'USER_INPUT'
           }

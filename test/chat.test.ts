@@ -243,7 +243,17 @@ test('contentsが無いペイロードでも落ちず、新contentTypeをyield�
     ws.emit(append(undefined)) // #20: contents is not iterable
     ws.emit(
       append([
-        { contentType: 'ANNOTATION', annotationData: { foo: 1 } },
+        { contentType: 'ANNOTATION', annotationData: { annotations: [{
+          "url": "https://newsdig.tbs.co.jp/list/genre/%E5%9B%BD%E5%86%85",
+          "title": "国内のニュース一覧 | TBS NEWS DIG",
+          "startIndex": -1,
+          "endIndex": -1,
+          "type": "News",
+          "snippet": "国内のニュース一覧 | TBS NEWS DIG 国内の記事一覧 405,495 件 1〜20件を表示中 長野県産食材を...",
+          "iconUrl": "https://www.google.com/s2/favicons?sz=64&domain_url=https%3A%2F%2Fnewsdig.tbs.co.jp",
+          "defaultIconUrl": "https://www.google.com/s2/favicons?sz=64&domain_url=https://example.com",
+          "domainName": "newsdig.tbs.co.jp"
+}] } },
         { contentType: 'FOLLOWUP_FILTERS', followupFiltersData: { filters: ['Lenovo', 'HP'] } },
         {
           contentType: 'AGENT_STEP',
@@ -260,8 +270,46 @@ test('contentsが無いペイロードでも落ちず、新contentTypeをyield�
     chunks.map((c) => c.type),
     ['ack', 'annotation', 'followup-filters', 'agent-step', 'unknown', 'text-delta', 'done'],
   )
+  const ann = chunks.find((c) => c.type === 'annotation')
+  assert.equal(ann?.type === 'annotation' ? ann.annotations.length : -1, 1)
+  assert.equal(
+    ann?.type === 'annotation' ? ann.annotations[0]?.domainName : '',
+    'newsdig.tbs.co.jp',
+  )
+  assert.equal(ann?.type === 'annotation' ? ann.annotations[0]?.startIndex : 0, -1)
   const ff = chunks.find((c) => c.type === 'followup-filters')
   assert.deepEqual(ff?.type === 'followup-filters' ? ff.filters : null, ['Lenovo', 'HP'])
+  thread.close()
+})
+
+test('NEXT_SUGGESTIONが型付きchunkで流れる (ライブテスト 2026-12-12)', async () => {
+  const { thread } = await makeThread()
+  FakeWebSocket.onSend = (ws) => {
+    ws.emit(ack())
+    ws.emit(
+      append([
+        text('ok'),
+        {
+          contentType: 'NEXT_SUGGESTION',
+          nextSuggestionData: { followups: ['もっと詳しく', '別の角度で'] },
+        },
+        { contentType: 'NEXT_SUGGESTION', nextSuggestionData: {} },
+      ]),
+    )
+    ws.emit(done())
+  }
+  const chunks = await sendText(thread)
+  assert.deepEqual(
+    chunks.map((c) => c.type),
+    ['ack', 'text-delta', 'next-suggestion', 'next-suggestion', 'done'],
+  )
+  const sug = chunks.filter((c) => c.type === 'next-suggestion')
+  assert.deepEqual(sug[0]?.type === 'next-suggestion' ? sug[0].followups : null, [
+    'もっと詳しく',
+    '別の角度で',
+  ])
+  // nextSuggestionData欠落でも落ちず空配列
+  assert.deepEqual(sug[1]?.type === 'next-suggestion' ? sug[1].followups : null, [])
   thread.close()
 })
 
