@@ -50,7 +50,7 @@ const favs = await user.listFavorites() // 匿名は空
 const thread = await user.createThread({ scenarioAgentId: ids.RAKUTEN_TRAVEL_AGENT_ID })
 ```
 
-スレッド一覧（サーバー保存分。匿名は空、ログイン後に履歴が入る）:
+スレッド一覧（サーバー保存分。匿名は空）:
 
 ```ts
 const threads = await user.listThreads({ pageSize: 20, pageNum: 0 })
@@ -115,6 +115,10 @@ thread.stop() // 進行中の生成を止める（クライアント側。サー
 - AI SDK層は複数メッセージ履歴を1通に平坦化して送る（thread使い回し時は
   `providerOptions: { rakutenai: { thread, history: 'last-user-only' } }` 推奨）。
   temperature等の未対応パラメータとtoolsは warnings で返る。
+
+> このライブラリは匿名がデフォルトです。楽天IDログインについては試験的な実装があり、
+> マージするかどうかはメンテナーの判断に任せています。詳しくは issue
+> 「楽天IDログインについて (試験的実装あり・要相談)」を参照してください。
 
 ## development
 
