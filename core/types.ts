@@ -320,9 +320,10 @@ export async function getSignedHeaders(
   method: string,
   urlPath: string,
   params: Record<string, string> = {},
+  overrides?: { timestamp?: string; nonce?: string },
 ) {
-  const timestamp = Math.floor(Date.now() / 1000).toString()
-  const nonce = generateNonce()
+  const timestamp = overrides?.timestamp ?? Math.floor(Date.now() / 1000).toString()
+  const nonce = overrides?.nonce ?? generateNonce()
   const rawString = `${method.toUpperCase()}${urlPath}${signedParamString(Object.entries(params))}${timestamp}${nonce}`
   const signature = await generateSignature(rawString, SECRET_KEY)
 
@@ -331,6 +332,41 @@ export async function getSignedHeaders(
     'X-Nonce': nonce,
     'X-Signature': signature,
   }
+}
+
+/**
+ * クエリ付き署名GET。
+ * Webアプリの署名はクエリパラメータも署名対象（METHOD + path + ソート済み k=v
+ * + timestamp + nonce）だが、従来の呼び出し側は params を渡していなかったため、
+ * クエリ付きGETは `4030101 Signature validation failed` で弾かれる。
+ * このヘルパーはURLのクエリ文字列と署名対象パラメータを同じ値から作るので、
+ * 両者の食い違いが起きない。
+ */
+async function signedQueryGet<T>(
+  deviceId: string,
+  token: string | undefined,
+  endpoint: string,
+  params: Record<string, string>,
+  opts: RequestOptions | undefined,
+  fallbackMessage: string,
+  validate: (data: unknown) => T,
+): Promise<{ data: T; headers: Headers }> {
+  const qs = new URLSearchParams(params).toString()
+  const url = `${BASE_URL}${endpoint}${qs ? `?${qs}` : ''}`
+  return apiRequest(
+    url,
+    {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        ...baseHeaders(deviceId, token),
+        ...(await getSignedHeaders('GET', endpoint, params)),
+      },
+    },
+    opts,
+    fallbackMessage,
+    validate,
+  )
 }
 
 const baseHeaders = (deviceId: string, token?: string) => ({
