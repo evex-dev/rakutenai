@@ -3,13 +3,9 @@
     // Environment setup & latest features
     "lib": ["ESNext", "WebWorker"],
     "target": "ESNext",
-    "module": "Preserve",
-    "moduleDetection": "force",
-    "jsx": "react-jsx",
-    "allowJs": true,
-
-    // Bundler mode
-    "moduleResolution": "bundler",
+    "module": "nodenext",
+    "allowJs": false,
+    "moduleResolution": "nodenext",
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
@@ -18,15 +14,23 @@
     "strict": true,
     "skipLibCheck": true,
     "noFallthroughCasesInSwitch": true,
+    // "esModuleInterop": true,
+    "declaration": true, // isolatedDeclarations
+    "isolatedModules": true,
+    "forceConsistentCasingInFileNames": true, // Windows
+    "noImplicitReturns": true,
+    "noUncheckedSideEffectImports": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    // "noPropertyAccessFromIndexSignature": true,
 
-    // Some stricter flags (disabled by default)
-    "noUnusedLocals": false,
-    "noUnusedParameters": false,
-    "noPropertyAccessFromIndexSignature": false,
+    "isolatedDeclarations": true,
 
-    // "isolatedDeclarations": true,
+    "erasableSyntaxOnly": true,
+    "noImplicitAny": true,
+    "exactOptionalPropertyTypes": true,
 
     // Node.js types
     "types": ["node"]
