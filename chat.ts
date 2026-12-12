@@ -224,6 +224,8 @@ export interface UsageStats {
   messages: number
 }
 
+export type LastUsageStats = { inputTokens: number; outputTokens: number; cachedInputTokens?: number } | null
+
 export interface AgentStepData {
   label?: string
   stepType?: string
@@ -365,8 +367,7 @@ export class Thread {
     totalTokens: 0,
     messages: 0,
   }
-  #lastUsage: { inputTokens: number; outputTokens: number; cachedInputTokens?: number } | null =
-    null
+  #lastUsage: LastUsageStats = null
 
   constructor(id: string, user: User, ws?: WebSocket, opts?: ThreadOptions) {
     this.id = id
@@ -408,7 +409,7 @@ export class Thread {
   }
 
   /** 直近のメッセージのトークン使用量。未報告ならnull */
-  get lastUsage() {
+  get lastUsage(): LastUsageStats | null {
     return this.#lastUsage ? { ...this.#lastUsage } : null
   }
 

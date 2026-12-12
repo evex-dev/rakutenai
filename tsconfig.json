@@ -26,6 +26,8 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false,
 
+    // "isolatedDeclarations": true,
+
     // Node.js types
     "types": ["node"]
   }

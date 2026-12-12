@@ -246,7 +246,7 @@ export interface ThreadData {
   scenarioAgentThreadIcon?: string
 }
 
-export const generateDeviceID = () => {
+export const generateDeviceID = (): string => {
   // Math.randomではなく暗号論的乱数を使う
   const bytes = new Uint8Array(6)
   crypto.getRandomValues(bytes)
